@@ -1,0 +1,237 @@
+$(function() {
+    var HTTPbase = '{{.HTTPBase}}';
+    var WSbase = '{{.WSBase}}';
+
+    var dispatcher;
+    var heartbeat_timer, queue_check_timer;
+    var heartbeat_period = 5000;
+    var queue_check_period = 1000;
+
+    function SimpleWS(url) {
+        var self = this;
+        this.url = url;
+        this.state = 'disconnected';
+        this.callbacks = {};
+        this.conn = null;
+        this.queue = [];
+
+        this.connect = function() {
+            console.log('Connecting WebSocket to ' + self.url);
+            self.conn = new WebSocket(self.url);
+            self.conn.onopen = function() {
+                console.log('WebSocket connected');
+                self.state = 'connected';
+                if (self.on_open) self.on_open();
+                while (self.queue.length > 0) {
+                    var msg = self.queue.shift();
+                    self.conn.send(JSON.stringify(msg));
+                }
+            };
+            self.conn.onmessage = function(e) {
+                var msg = JSON.parse(e.data);
+                if (msg.event && self.callbacks[msg.event]) {
+                    for (var i = 0; i < self.callbacks[msg.event].length; i++) {
+                        self.callbacks[msg.event][i](msg);
+                    }
+                }
+                if (msg.status === 'success' && self.callbacks['_success']) {
+                    for (var i = 0; i < self.callbacks['_success'].length; i++) {
+                        self.callbacks['_success'][i](msg);
+                    }
+                }
+                if (msg.status === 'failure' && self.callbacks['_failure']) {
+                    for (var i = 0; i < self.callbacks['_failure'].length; i++) {
+                        self.callbacks['_failure'][i](msg);
+                    }
+                }
+            };
+            self.conn.onclose = function() {
+                console.log('WebSocket disconnected');
+                self.state = 'disconnected';
+                if (self.on_close) self.on_close();
+            };
+        };
+
+        this.bind = function(event, callback) {
+            if (!self.callbacks[event]) self.callbacks[event] = [];
+            self.callbacks[event].push(callback);
+        };
+
+        this.trigger = function(event, data, success, failure) {
+            var msg = {event: event, data: data};
+            if (success) {
+                self.callbacks['_success'] = self.callbacks['_success'] || [];
+                self.callbacks['_success'].push(success);
+            }
+            if (failure) {
+                self.callbacks['_failure'] = self.callbacks['_failure'] || [];
+                self.callbacks['_failure'].push(failure);
+            }
+            if (self.state === 'connected') {
+                self.conn.send(JSON.stringify(msg));
+            } else {
+                self.queue.push(msg);
+            }
+        };
+
+        this.connect();
+    }
+
+    function register_success(data) {
+        console.log('Register Success');
+        if (data.data && data.data.uuid) {
+            $.cookie('uuid', data.data.uuid);
+        }
+        heartbeat_timer = setTimeout(send_heartbeat, heartbeat_period);
+    }
+
+    function register_failure(data) {
+        console.log('Register Failure: ' + (data.data && data.data.message ? data.data.message : 'unknown'));
+        setTimeout(register_node, 10000);
+    }
+
+    function register_node() {
+        var node = {uuid: $.cookie('uuid')};
+        dispatcher.trigger('node.register', $.cookie('uuid') ? {uuid: $.cookie('uuid')} : {});
+    }
+
+    function store_block(data) {
+        var d = data.data || data;
+        console.log('Storing data for block ' + d.block_id);
+        localStorage[d.block_id] = d.block_data;
+    }
+
+    function send_block(data) {
+        var d = data.data || data;
+        console.log('Sending data for block ' + d.block_id);
+        var block = {
+            block_id: d.block_id,
+            block_data: localStorage[d.block_id]
+        };
+        dispatcher.trigger('block.upload', block);
+    }
+
+    function send_heartbeat() {
+        var blocks = [];
+        for (var key in localStorage) {
+            if (localStorage.hasOwnProperty(key) && key.indexOf('fileblock') === 0) {
+                blocks.push({
+                    block_id: key,
+                    md5: $.md5(localStorage[key])
+                });
+            }
+        }
+        dispatcher.trigger('node.heartbeat', blocks, clear_blocks);
+        heartbeat_timer = setTimeout(send_heartbeat, heartbeat_period);
+    }
+
+    function clear_blocks(data) {
+        var toDelete = data.data || [];
+        for (var i = 0; i < toDelete.length; i++) {
+            console.log('Clearing block ' + toDelete[i]);
+            localStorage.removeItem(toDelete[i]);
+        }
+    }
+
+    function ws_node() {
+        console.log('Starting WS Node.');
+        dispatcher = new SimpleWS(WSbase + '/ws');
+        dispatcher.on_open = function() {
+            var node = {uuid: $.cookie('uuid')};
+            if ($.cookie('uuid')) {
+                dispatcher.trigger('node.register', {uuid: $.cookie('uuid')}, register_success, register_failure);
+            } else {
+                dispatcher.trigger('node.register', {}, register_success, register_failure);
+            }
+            dispatcher.bind('store_block', store_block);
+            dispatcher.bind('send_block', send_block);
+        };
+        dispatcher.on_close = function() {
+            ajax_node();
+        };
+    }
+
+    function ajax_node() {
+        console.log('Starting AJAX Node.');
+
+        function register() {
+            $.post('/ajax/register', {}, 'json')
+                .done(function() {
+                    console.log('AJAX Register Success');
+                    heartbeat_timer = setTimeout(ajax_heartbeat, heartbeat_period);
+                    queue_check_timer = setTimeout(check_queue, queue_check_period);
+                })
+                .fail(function() {
+                    console.log('AJAX Register Failure');
+                    setTimeout(register, 5000);
+                });
+        }
+
+        register();
+
+        function ajax_heartbeat() {
+            var blocks = [];
+            for (var key in localStorage) {
+                if (localStorage.hasOwnProperty(key) && key.indexOf('fileblock') === 0) {
+                    blocks.push({
+                        block_id: key,
+                        md5: $.md5(localStorage[key])
+                    });
+                }
+            }
+
+            $.ajax({
+                    url: '/ajax/heartbeat',
+                    method: 'POST',
+                    contentType: 'application/json',
+                    data: JSON.stringify({blocks: blocks}),
+                    dataType: 'json'
+                }).done(function(data) {
+                    if (data.to_delete) {
+                        for (var i = 0; i < data.to_delete.length; i++) {
+                            console.log('Clearing block ' + data.to_delete[i]);
+                            localStorage.removeItem(data.to_delete[i]);
+                        }
+                    }
+                });
+            heartbeat_timer = setTimeout(ajax_heartbeat, heartbeat_period);
+        }
+
+        function check_queue() {
+            $.post('/ajax/check_queue', {}, 'json')
+                .done(function(data) {
+                    if (data.to_send) {
+                        for (var i = 0; i < data.to_send.length; i++) {
+                            console.log('Sending data for block ' + data.to_send[i]);
+                            $.post('/ajax/block_upload', {
+                                block_id: data.to_send[i],
+                                block_data: localStorage[data.to_send[i]]
+                            });
+                        }
+                    }
+                    if (data.to_store) {
+                        for (var i = 0; i < data.to_store.length; i++) {
+                            console.log('Storing data for block ' + data.to_store[i].block_id);
+                            localStorage[data.to_store[i].block_id] = data.to_store[i].block_data;
+                        }
+                    }
+                });
+            queue_check_timer = setTimeout(check_queue, queue_check_period);
+        }
+    }
+
+    function main() {
+        console.log('JS Loaded.');
+
+        if (!window.localStorage) return;
+
+        try {
+            ws_node();
+        } catch(e) {
+            console.log('WebSocket failed, falling back to AJAX');
+            ajax_node();
+        }
+    }
+
+    main();
+});

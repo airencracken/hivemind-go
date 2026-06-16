@@ -1,0 +1,95 @@
+{{define "file_fetch.html"}}
+<!DOCTYPE html>
+<html>
+<head>
+  <title>HiveMind - Fetch File</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@3.4.1/dist/css/bootstrap.min.css" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@3.4.1/dist/js/bootstrap.min.js"></script>
+  <script>
+    $(document).ready(function(){
+      $('#fetch-button').click(function(){
+        retrieve_file($(this).data('fileid'), $('#password').val());
+      });
+
+      function retrieve_file(id, password) {
+        $.get('/file/' + id + '/retrieve')
+          .done(function() {
+            $('#loadingdiv').show();
+            $('#loadingmsg').text('File blocks are loading ...');
+            show_percentage(0);
+            download_file(id, password);
+          });
+      }
+
+      function download_file(id, password) {
+        $.ajax({
+          url: '/file/' + id + '/download_ready',
+          cache: false,
+          method: 'post',
+          data: {password: password}
+        }).done(function() {
+          $('#loadingmsg').text('File load complete!');
+          show_percentage(100);
+          window.location.replace('/file/' + id + '/download?password=' + encodeURIComponent(password));
+        }).fail(function(resp) {
+          var data = JSON.parse(resp.responseText);
+          if (data.err == 'incomplete') {
+            var percentage = data.percentage;
+            show_percentage(percentage);
+            $('#loadingbar').width(percentage + '%');
+            setTimeout(function(){download_file(id, password)}, 250);
+          }
+          if (data.err == 'password_incorrect') {
+            $('#loadingmsg').text('Password Incorrect!');
+          }
+        });
+      }
+
+      function show_percentage(percentage) {
+        $('#loadingbar').width(percentage + '%');
+      }
+    });
+  </script>
+</head>
+<body>
+
+<nav class="navbar navbar-default" role="navigation">
+  <div class="container-fluid">
+    <div class="navbar-header">
+      <a class="navbar-brand" href="/">HiveMind</a>
+    </div>
+    <ul class="nav navbar-nav">
+      <li><a href="/file">Files</a></li>
+      <li><a href="/node/index">Nodes</a></li>
+    </ul>
+  </div>
+</nav>
+
+<div class="container-fluid">
+  <div class="row">
+    <div class="col-md-12">
+
+      <h3>Fetch file: {{.File.Name}}</h3>
+
+      <p>
+        <input class="form-control input-medium" style="display:inline; width:auto" id="password" placeholder="Password" size="30" type="password">
+        <button id="fetch-button" class="btn btn-primary" type="button" data-fileid="{{.File.ID}}">Fetch File</button>
+      </p>
+
+      <div id="loadingdiv" style="display: none; margin-top: 30px">
+        <p id="loadingmsg">File blocks are loading ...</p>
+        <p>
+          <div class="progress progress-striped active">
+            <div id="loadingbar" class="progress-bar" style="width: 0%;"></div>
+          </div>
+        </p>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
+{{end}}
